@@ -230,6 +230,9 @@ int open_seq(snd_seq_t** seq)
 	snd_seq_set_client_name(*seq, arguments.name);
 
 	snd_midi_event_new(16, &midi_enc);
+	/* The cases in write_midi_action_to_serial_port write the status byte themselves, so the decoder
+	   must always count it (running status would leave it out of the byte count) */
+	snd_midi_event_no_status(midi_enc, 1);
 
 	int deviceType = SND_SEQ_PORT_TYPE_APPLICATION;
 	if (arguments.hardwaredevice == TRUE) {
@@ -385,18 +388,20 @@ void parse_midi_command(snd_seq_t* seq, int port_out_id, unsigned char *buf, int
 void write_midi_action_to_serial_port(snd_seq_t* seq_handle)
 {
 	snd_seq_event_t* ev;
-	int errorAndByteCount = 0;
+	int errorOrBytesRemaining = 0;
 	unsigned char bytes[12] = {0x00, 0x00, 0xFF};  // *new*
-	unsigned char sysex_data[8192];  // *new*
-	int sysex_len = 0;  // *new*
+	unsigned char* writeData = bytes;
+	long writeLength = 0;
 
 	do
 	{
-		errorAndByteCount = snd_seq_event_input(seq_handle, &ev);
+		errorOrBytesRemaining = snd_seq_event_input(seq_handle, &ev);
 
-		if (errorAndByteCount >= 0) {
+		if (errorOrBytesRemaining >= 0) {
 
-			snd_midi_event_decode(midi_enc, bytes, sizeof(bytes), ev);
+			/* Negative for an event with no MIDI bytes, such as a port subscription */
+			writeData = bytes;
+			writeLength = snd_midi_event_decode(midi_enc, bytes, sizeof(bytes), ev);
 			switch (ev->type)
 			{
 
@@ -509,14 +514,15 @@ void write_midi_action_to_serial_port(snd_seq_t* seq_handle)
 					break;
 
 				case SND_SEQ_EVENT_SYSEX:  // *new*
-					sysex_len = ev->data.ext.len;
-					if (!arguments.silent && arguments.verbose) printf("Alsa    F0 Sysex len = %04X   ", sysex_len);
+					/* As sysex is often much longer than a normal midi message, instead of performing new allocations
+					   or doing a chunked write, we write the data directly from the event. This ensures that everything
+					   else remains lean, while allowing sysex to be as large as it wants to be. */
+					writeData = (unsigned char*)ev->data.ext.ptr;
+					writeLength = ev->data.ext.len;
+					if (!arguments.silent && arguments.verbose) printf("Alsa    F0 Sysex len = %04lX   ", writeLength);
 					int i;
-					for (i=0; i<sysex_len; i++) {
-						unsigned char* valPtr = (unsigned char*)ev->data.ext.ptr;  // *new*
-						unsigned char val = valPtr[i];  // *new*
-						if (!arguments.silent && arguments.verbose) printf("%02X ", val);  // *new* unsigned char cast suppressed
-						sysex_data[i] = val & 0xFF;  // *new* &0xFF (protection ?)
+					for (i=0; i<writeLength; i++) {
+						if (!arguments.silent && arguments.verbose) printf("%02X ", writeData[i]);  // *new* unsigned char cast suppressed
 					}
 					if (!arguments.silent && arguments.verbose) {
 						printf("\n");  // *new*
@@ -526,29 +532,25 @@ void write_midi_action_to_serial_port(snd_seq_t* seq_handle)
 
 				default:
 					if (!arguments.silent) {  // *new*
-						bytes[0] = ev->type;
-						printf("Alsa    %02X Unknown MIDI cmd   %02X %02X %02X\n", bytes[0]&0xF0, bytes[0]&0x0F, bytes[1], bytes[2]);  // *new*
+						/* bytes holds what the decoder wrote for this event, so it is left as it is */
+						printf("Alsa    %02X Unknown MIDI cmd   %02X %02X %02X\n", ev->type&0xF0, ev->type&0x0F, bytes[1], bytes[2]);  // *new*
 						fflush(stdout);  // *new*
 					}
 					break;
 			}
+
+			if (writeLength > 0) {
+				write(serial, writeData, writeLength);
+				tcdrain(serial);
+			}
+
+			snd_seq_free_event(ev);
 		} else {
 			if (!arguments.silent) {
-				printf("Error %i reading from ALSA: %s\n", errorAndByteCount, strerror(abs(errorAndByteCount)));
+				printf("Error %i reading from ALSA: %s\n", errorOrBytesRemaining, strerror(abs(errorOrBytesRemaining)));
 				fflush(stdout);
 			}
 		}
-
-		// *new* sysex addition
-		if (sysex_len > 0) {
-			write(serial, sysex_data, sysex_len);
-			tcdrain(serial);  // *new* (speed up ?)
-		} else {
-			write(serial, bytes, errorAndByteCount);
-			tcdrain(serial);
-		}
-
-		snd_seq_free_event(ev);
 
 	} while (snd_seq_event_input_pending(seq_handle, 0) > 0);
 }
