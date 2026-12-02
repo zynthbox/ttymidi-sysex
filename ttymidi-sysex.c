@@ -541,7 +541,10 @@ void write_midi_action_to_serial_port(snd_seq_t* seq_handle)
 
 			if (writeLength > 0) {
 				write(serial, writeData, writeLength);
-				tcdrain(serial);
+				/* tcdrain sleeps for a full scheduler tick (about 8ms), so only drain when we actually need it for sysex */
+				if (ev->type == SND_SEQ_EVENT_SYSEX) {
+					tcdrain(serial);
+				}
 			}
 
 			snd_seq_free_event(ev);
