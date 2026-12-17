@@ -99,6 +99,11 @@
 #define MAX_DEV_STR_LEN    32
 #define MAX_MSG_SIZE     1024
 #define BUF_SIZE         1024  // Size of the serial midi buffer - determines the maximum size of sysex messages *new*
+/* How many events the sequencer may hold for us before we read them (the kernel's default is 200, and its
+   largest is 2000). A SysEx can arrive cut into many small events, and while we write one to the serial
+   port at MIDI speed the rest wait in this pool, so a dump of a few kilobytes would fill the default pool,
+   and the sequencer drops what does not fit without telling either side */
+#define ALSA_INPUT_POOL_SIZE 2000
 
 /* change this definition for the correct port */
 //#define _POSIX_SOURCE 1 /* POSIX compliant source */
@@ -228,6 +233,10 @@ int open_seq(snd_seq_t** seq)
 	}
 
 	snd_seq_set_client_name(*seq, arguments.name);
+	if (snd_seq_set_client_pool_input(*seq, ALSA_INPUT_POOL_SIZE) < 0)
+	{
+		fprintf(stderr, "Could not make the sequencer's input pool hold %d events, long SysEx messages may be cut.\n", ALSA_INPUT_POOL_SIZE);
+	}
 
 	snd_midi_event_new(16, &midi_enc);
 	/* The cases in write_midi_action_to_serial_port write the status byte themselves, so the decoder
